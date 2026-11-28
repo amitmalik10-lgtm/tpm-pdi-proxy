@@ -24,6 +24,10 @@ The free web service sleeps when idle (cold start about 30–60 seconds). The si
 
 The free Postgres instance expires after 30 days unless upgraded.
 
+## Human verification (Cloudflare Turnstile)
+
+C-Store sign-in shows a Cloudflare “Verify you are human” checkbox. The box worker fills the username and password, then pauses the job in `needs_human_verification`. The site shows a live, cropped view of that widget (password is never included). Clicks on that image are relayed to the headed Chrome window. Only the job owner’s session can view the frame or send clicks. The job times out after 3 minutes if the box is not ticked.
+
 ## Box worker (free C-Store login / import)
 
 Render’s free Node instance has no Chromium. A worker on this box (`bin/box-worker.mjs`, kept alive by `supervise.sh`) polls the proxy over **outbound HTTPS only**, presents `WORKER_TOKEN`, receives the decrypted login only for that request, runs the C-Store login or import headlessly, and posts status back.

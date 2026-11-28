@@ -6,6 +6,7 @@ set -u
 cd "$(dirname "$0")"
 TOKEN_FILE="${WORKER_TOKEN_FILE:-/workspace/.secrets/pdi-worker-token}"
 export PROXY_URL="${PROXY_URL:-https://tpm-pdi-proxy.onrender.com}"
+export DISPLAY="${DISPLAY:-:12}"
 if [ -z "${WORKER_TOKEN:-}" ] && [ -f "$TOKEN_FILE" ]; then
   WORKER_TOKEN="$(cat "$TOKEN_FILE")"
   export WORKER_TOKEN

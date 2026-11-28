@@ -9,7 +9,8 @@ import { saveLink, getRecord, publicStatus, unlockPassword, setLastTest, deleteL
 import { extractWithGrok, pdfToJpegs } from "./lib/extract-ai.mjs";
 import { REAL_CSTORE_STEPS, TEST_CONNECTION_STEPS } from "./lib/pdi-worker.mjs";
 import { workerAuthorized, workerTokenConfigured } from "./lib/worker-auth.mjs";
-import { createJob, getJob, claimNextJob, updateJob, expireStaleJobs, publicJob, jobStoreMode } from "./lib/job-store.mjs";
+import { createJob, getJob, claimNextJob, updateJob, expireStaleJobs, publicJob, jobStoreMode, touchJob } from "./lib/job-store.mjs";
+import { putCaptchaFrame, addCaptchaClick, getCaptchaFrame, captchaPublicMeta, clearCaptchaSession } from "./lib/captcha-session.mjs";
 
 const PORT = Number(process.env.PORT || 8787);
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -55,11 +56,14 @@ app.use((req, res, next) => {
   if (req.path.startsWith("/extract")) {
     limit = 20;
     bucket = "extract";
+  } else if (req.path.includes("/captcha")) {
+    limit = 800;
+    bucket = "captcha";
   } else if (req.path.startsWith("/worker/")) {
-    limit = 600;
+    limit = 800;
     bucket = "worker";
   } else if (req.path.startsWith("/pdi/jobs")) {
-    limit = 240;
+    limit = 400;
     bucket = "jobs";
   } else if (req.path.startsWith("/pdi/")) {
     limit = 60;
@@ -233,14 +237,79 @@ app.post("/pdi/import", async (req, res) => {
   }
 });
 
+function decorateJob(job) {
+  const pub = publicJob(job);
+  if (!pub) return pub;
+  if (job.status === "needs_human_verification") {
+    pub.captcha = captchaPublicMeta(job.id);
+  }
+  return pub;
+}
+
+function requireJobOwner(req, res, job) {
+  const id = accountIdOf(req);
+  if (!id || !job || id !== job.accountId) {
+    res.status(403).json({ ok: false, error: "You cannot access this job." });
+    return false;
+  }
+  return true;
+}
+
 app.get("/pdi/jobs/:id", async (req, res) => {
   try {
     await expireStaleJobs();
     const job = await getJob(req.params.id);
     if (!job) return res.status(404).json({ ok: false, error: "Unknown job." });
-    res.json(publicJob(job));
+    res.json(decorateJob(job));
   } catch (err) {
     res.status(500).json({ ok: false, error: "Could not read job status." });
+  }
+});
+
+app.get("/pdi/jobs/:id/captcha", async (req, res) => {
+  try {
+    const job = await getJob(req.params.id);
+    if (!job) return res.status(404).json({ ok: false, error: "Unknown job." });
+    if (!requireJobOwner(req, res, job)) return;
+    if (job.status !== "needs_human_verification") {
+      return res.status(409).json({ ok: false, error: "This job is not waiting for verification." });
+    }
+    const frame = getCaptchaFrame(job.id);
+    if (!frame || !frame.jpeg) return res.status(204).end();
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "image/jpeg");
+    res.setHeader("X-Captcha-Width", String(frame.width || 0));
+    res.setHeader("X-Captcha-Height", String(frame.height || 0));
+    return res.send(frame.jpeg);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: "Could not load the verification view." });
+  }
+});
+
+app.post("/pdi/jobs/:id/captcha-click", async (req, res) => {
+  try {
+    const job = await getJob(req.params.id);
+    if (!job) return res.status(404).json({ ok: false, error: "Unknown job." });
+    if (!requireJobOwner(req, res, job)) return;
+    if (job.status !== "needs_human_verification") {
+      return res.status(409).json({ ok: false, error: "This job is not waiting for verification." });
+    }
+    const x = Number(req.body && req.body.x);
+    const y = Number(req.body && req.body.y);
+    const frame = getCaptchaFrame(job.id);
+    const w = (frame && frame.width) || 0;
+    const h = (frame && frame.height) || 0;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return res.status(400).json({ ok: false, error: "Click coordinates are required." });
+    }
+    if (w && h && (x < -20 || y < -20 || x > w + 20 || y > h + 20)) {
+      return res.status(400).json({ ok: false, error: "Click was outside the verification view." });
+    }
+    const click = addCaptchaClick(job.id, { x, y });
+    if (!click) return res.status(409).json({ ok: false, error: "The verification view is not ready." });
+    res.json({ ok: true, lastClick: { x: click.x, y: click.y, at: click.at } });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: "Could not send the click." });
   }
 });
 
@@ -282,6 +351,24 @@ app.post("/worker/claim", async (req, res) => {
   }
 });
 
+app.post("/worker/jobs/:id/captcha", async (req, res) => {
+  if (!requireWorker(req, res)) return;
+  try {
+    const job = await getJob(req.params.id);
+    if (!job) return res.status(404).json({ ok: false, error: "Unknown job." });
+    await touchJob(job.id);
+    const result = putCaptchaFrame(job.id, {
+      jpeg: req.body && req.body.image,
+      width: req.body && req.body.width,
+      height: req.body && req.body.height,
+      crop: req.body && req.body.crop,
+    });
+    res.json({ ok: true, clicks: result.clicks || [] });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: "Could not store the verification view." });
+  }
+});
+
 app.post("/worker/jobs/:id", async (req, res) => {
   if (!requireWorker(req, res)) return;
   try {
@@ -295,13 +382,16 @@ app.post("/worker/jobs/:id", async (req, res) => {
       error: req.body.error !== undefined ? req.body.error : job.error,
     };
     const updated = await updateJob(job.id, patch);
+    if (patch.status === "completed" || patch.status === "failed") {
+      clearCaptchaSession(job.id);
+    }
     if (job.type === "test" && (patch.status === "completed" || patch.status === "failed")) {
       const ok = patch.status === "completed" && !(patch.result && patch.result.ok === false);
       const message = (patch.result && patch.result.message) || patch.error || (ok ? "Connection succeeded." : "Connection failed.");
       await setLastTest(job.accountId, { ok, at: Date.now(), message });
     }
     console.log("worker update type=" + job.type + " job=" + job.id + " status=" + patch.status);
-    res.json(publicJob(updated));
+    res.json(decorateJob(updated));
   } catch (err) {
     res.status(500).json({ ok: false, error: "Could not update the job." });
   }

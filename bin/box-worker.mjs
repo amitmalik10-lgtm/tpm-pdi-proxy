@@ -60,6 +60,18 @@ async function report(jobId, patch) {
   return json;
 }
 
+async function syncCaptchaFrame(jobId, frame) {
+  const body = {
+    image: frame && frame.jpeg ? Buffer.from(frame.jpeg).toString("base64") : "",
+    width: frame && frame.width,
+    height: frame && frame.height,
+    crop: frame && frame.crop,
+  };
+  const { status, json } = await request("/worker/jobs/" + jobId + "/captcha", { method: "POST", body, timeoutMs: 15000 });
+  if (status >= 400) return [];
+  return (json && json.clicks) || [];
+}
+
 async function runTest(job) {
   const creds = job.creds || {};
   const result = await testConnection({
@@ -67,6 +79,12 @@ async function runTest(job) {
     username: creds.username,
     password: creds.password,
     dryRun: false,
+    onNeedHuman: () => {
+      log("waiting for human verification job=" + job.id);
+      return report(job.id, { status: "needs_human_verification", index: 0 });
+    },
+    syncFrame: (frame) => syncCaptchaFrame(job.id, frame),
+    onResume: () => report(job.id, { status: "running", index: 1 }),
   });
   if (result.ok) {
     await report(job.id, { status: "completed", result, index: 2, steps: markAll(job.steps, "done") });
@@ -90,6 +108,12 @@ async function runImport(job) {
     totalCents: payload.totalCents,
     lines: payload.lines || [],
     dryRun: false,
+    onNeedHuman: () => {
+      log("waiting for human verification job=" + job.id);
+      return report(job.id, { status: "needs_human_verification", index: 0 });
+    },
+    syncFrame: (frame) => syncCaptchaFrame(job.id, frame),
+    onResume: () => report(job.id, { status: "running", index: 0 }),
     onProgress: ({ index, step, total }) => {
       const steps = (job.steps || []).map((s, i) => ({
         ...s,
