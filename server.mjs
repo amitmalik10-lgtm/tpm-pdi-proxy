@@ -50,11 +50,22 @@ function rateLimit(key, limit, windowMs) {
 
 app.use((req, res, next) => {
   const ip = req.ip || req.headers["x-forwarded-for"] || "unknown";
-  let limit = 30;
-  if (req.path.startsWith("/extract")) limit = 20;
-  else if (req.path.startsWith("/worker/")) limit = 600;
-  else if (req.path.startsWith("/pdi/jobs")) limit = 240;
-  if (!rateLimit(ip + ":" + req.path.split("/")[1], limit, 10 * 60 * 1000)) {
+  let limit = 40;
+  let bucket = req.path.split("/")[1] || "root";
+  if (req.path.startsWith("/extract")) {
+    limit = 20;
+    bucket = "extract";
+  } else if (req.path.startsWith("/worker/")) {
+    limit = 600;
+    bucket = "worker";
+  } else if (req.path.startsWith("/pdi/jobs")) {
+    limit = 240;
+    bucket = "jobs";
+  } else if (req.path.startsWith("/pdi/")) {
+    limit = 60;
+    bucket = "pdi";
+  }
+  if (!rateLimit(ip + ":" + bucket, limit, 10 * 60 * 1000)) {
     return res.status(429).json({ ok: false, error: "Too many requests. Try again in a few minutes." });
   }
   next();
