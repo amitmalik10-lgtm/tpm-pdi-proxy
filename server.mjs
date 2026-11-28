@@ -5,11 +5,11 @@
  */
 import express from "express";
 import multer from "multer";
-import crypto from "crypto";
-import { saveLink, getRecord, publicStatus, unlockPassword, setLastTest, deleteLink, maskUsername, persistenceMode } from "./lib/crypto-store.mjs";
-import { browserAvailable, browserUnavailableMessage } from "./lib/pdi-worker.mjs";
-import { extractWithGrok, pdfToJpegs, mapAiToExtraction } from "./lib/extract-ai.mjs";
-import { testConnection, importInvoice, REAL_CSTORE_STEPS } from "./lib/pdi-worker.mjs";
+import { saveLink, getRecord, publicStatus, unlockPassword, setLastTest, deleteLink, persistenceMode } from "./lib/crypto-store.mjs";
+import { extractWithGrok, pdfToJpegs } from "./lib/extract-ai.mjs";
+import { REAL_CSTORE_STEPS, TEST_CONNECTION_STEPS } from "./lib/pdi-worker.mjs";
+import { workerAuthorized, workerTokenConfigured } from "./lib/worker-auth.mjs";
+import { createJob, getJob, claimNextJob, updateJob, expireStaleJobs, publicJob, jobStoreMode } from "./lib/job-store.mjs";
 
 const PORT = Number(process.env.PORT || 8787);
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -30,7 +30,7 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Account-Id");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Account-Id, Authorization");
     res.setHeader("Access-Control-Max-Age", "600");
   }
   if (req.method === "OPTIONS") return res.status(204).end();
@@ -50,7 +50,10 @@ function rateLimit(key, limit, windowMs) {
 
 app.use((req, res, next) => {
   const ip = req.ip || req.headers["x-forwarded-for"] || "unknown";
-  const limit = req.path.startsWith("/extract") ? 20 : 30;
+  let limit = 30;
+  if (req.path.startsWith("/extract")) limit = 20;
+  else if (req.path.startsWith("/worker/")) limit = 600;
+  else if (req.path.startsWith("/pdi/jobs")) limit = 240;
   if (!rateLimit(ip + ":" + req.path.split("/")[1], limit, 10 * 60 * 1000)) {
     return res.status(429).json({ ok: false, error: "Too many requests. Try again in a few minutes." });
   }
@@ -62,13 +65,26 @@ const upload = multer({
   limits: { fileSize: MAX_BYTES, files: 1 },
 });
 
+let lastWorkerSeen = 0;
+const WORKER_FRESH_MS = 45000;
+
+function workerOnline() {
+  return lastWorkerSeen > 0 && Date.now() - lastWorkerSeen < WORKER_FRESH_MS;
+}
+
+function touchWorker() {
+  lastWorkerSeen = Date.now();
+}
+
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "pdi-proxy",
     ai: Boolean(process.env.XAI_API_KEY),
     persistence: persistenceMode(),
-    pdiWorker: browserAvailable(),
+    jobStore: jobStoreMode(),
+    pdiWorker: workerOnline(),
+    workerConfigured: workerTokenConfigured(),
     time: Date.now(),
   });
 });
@@ -136,110 +152,148 @@ app.post("/pdi/unlink", async (req, res) => {
   }
 });
 
-app.post("/pdi/test", async (req, res) => {
-  const rec = await getRecord(accountIdOf(req));
-  if (!rec) return res.status(404).json({ ok: false, error: "No PDI account is linked." });
-  if (!browserAvailable() && process.env.PDI_DRY_RUN !== "1") {
-    return res.status(503).json({ ok: false, error: browserUnavailableMessage() });
+function requireWorker(req, res) {
+  if (!workerTokenConfigured()) {
+    res.status(503).json({ ok: false, error: "The box PDI worker is not configured." });
+    return false;
   }
-  let password;
-  try {
-    password = unlockPassword(rec);
-  } catch {
-    return res.status(500).json({ ok: false, error: "Could not unlock the stored login." });
+  if (!workerAuthorized(req)) {
+    res.status(401).json({ ok: false, error: "Worker authentication failed." });
+    return false;
   }
-  console.log("test start");
-  const result = await testConnection({
-    cstoreUrl: rec.cstoreUrl,
-    username: rec.username,
-    password,
-    dryRun: process.env.PDI_DRY_RUN === "1",
-  });
-  const lastTest = { ok: result.ok, at: Date.now(), message: result.message };
-  const status = await setLastTest(rec.accountId, lastTest);
-  console.log("test result", result.ok ? "ok" : "fail");
-  res.json({ ok: result.ok, message: result.message, ...(status || publicStatus(rec)) });
-});
+  touchWorker();
+  return true;
+}
 
-const jobs = new Map();
+app.post("/pdi/test", async (req, res) => {
+  try {
+    const rec = await getRecord(accountIdOf(req));
+    if (!rec) return res.status(404).json({ ok: false, error: "No PDI account is linked." });
+    if (!workerTokenConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        error: "Live PDI tests run on the box worker, which is not configured on this proxy (missing WORKER_TOKEN).",
+      });
+    }
+    await expireStaleJobs();
+    const job = await createJob({
+      type: "test",
+      accountId: rec.accountId,
+      payload: {},
+      steps: TEST_CONNECTION_STEPS,
+    });
+    console.log("test queued job=" + job.id);
+    res.json({ ok: true, jobId: job.id, status: job.status, steps: TEST_CONNECTION_STEPS });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: "Could not start the connection test." });
+  }
+});
 
 app.post("/pdi/import", async (req, res) => {
-  const rec = await getRecord(accountIdOf(req));
-  if (!rec) return res.status(404).json({ ok: false, error: "No PDI account is linked." });
-  if (!browserAvailable() && process.env.PDI_DRY_RUN !== "1") {
-    return res.status(503).json({ ok: false, error: browserUnavailableMessage() });
-  }
-  const jobId = crypto.randomBytes(8).toString("hex");
-  const job = {
-    id: jobId,
-    status: "running",
-    steps: REAL_CSTORE_STEPS.map((s) => ({ ...s, state: "pending" })),
-    index: -1,
-    result: null,
-    error: null,
-  };
-  jobs.set(jobId, job);
-  res.json({ ok: true, jobId, steps: REAL_CSTORE_STEPS });
-
-  let password;
   try {
-    password = unlockPassword(rec);
-  } catch (err) {
-    job.status = "failed";
-    job.error = "Could not unlock the stored login.";
-    return;
-  }
-  console.log("import start job=" + jobId + " lines=" + ((req.body.lines || []).length));
-  importInvoice({
-    cstoreUrl: rec.cstoreUrl,
-    username: rec.username,
-    password,
-    vendor: req.body.vendor,
-    invoiceNo: req.body.invoiceNo,
-    invoiceDate: req.body.invoiceDate,
-    ediText: req.body.ediText,
-    fileName: req.body.fileName,
-    totalCents: req.body.totalCents,
-    lines: req.body.lines || [],
-    dryRun: process.env.PDI_DRY_RUN === "1",
-    onProgress: ({ step, index, total }) => {
-      job.index = index;
-      job.steps = job.steps.map((s, i) => ({
-        ...s,
-        state: i < index ? "done" : i === index ? "active" : "pending",
-      }));
-      void total;
-      void step;
-    },
-  })
-    .then((result) => {
-      job.status = "completed";
-      job.result = result;
-      job.steps = job.steps.map((s) => ({ ...s, state: "done" }));
-      console.log("import done job=" + jobId);
-    })
-    .catch((err) => {
-      job.status = "failed";
-      job.error = String(err.message || "Import failed");
-      console.log("import fail job=" + jobId);
-    })
-    .finally(() => {
-      password = null;
+    const rec = await getRecord(accountIdOf(req));
+    if (!rec) return res.status(404).json({ ok: false, error: "No PDI account is linked." });
+    if (!workerTokenConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        error: "Live PDI imports run on the box worker, which is not configured on this proxy (missing WORKER_TOKEN).",
+      });
+    }
+    await expireStaleJobs();
+    const payload = {
+      vendor: req.body.vendor,
+      invoiceNo: req.body.invoiceNo,
+      invoiceDate: req.body.invoiceDate,
+      ediText: req.body.ediText,
+      fileName: req.body.fileName,
+      totalCents: req.body.totalCents,
+      lines: req.body.lines || [],
+    };
+    const job = await createJob({
+      type: "import",
+      accountId: rec.accountId,
+      payload,
+      steps: REAL_CSTORE_STEPS,
     });
+    console.log("import queued job=" + job.id + " lines=" + (payload.lines.length));
+    res.json({ ok: true, jobId: job.id, status: job.status, steps: REAL_CSTORE_STEPS });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: "Could not start the import job." });
+  }
 });
 
-app.get("/pdi/jobs/:id", (req, res) => {
-  const job = jobs.get(req.params.id);
-  if (!job) return res.status(404).json({ ok: false, error: "Unknown job." });
-  res.json({
-    ok: true,
-    jobId: job.id,
-    status: job.status,
-    index: job.index,
-    steps: job.steps,
-    result: job.result,
-    error: job.error,
-  });
+app.get("/pdi/jobs/:id", async (req, res) => {
+  try {
+    await expireStaleJobs();
+    const job = await getJob(req.params.id);
+    if (!job) return res.status(404).json({ ok: false, error: "Unknown job." });
+    res.json(publicJob(job));
+  } catch (err) {
+    res.status(500).json({ ok: false, error: "Could not read job status." });
+  }
+});
+
+app.post("/worker/claim", async (req, res) => {
+  if (!requireWorker(req, res)) return;
+  try {
+    await expireStaleJobs();
+    const job = await claimNextJob();
+    if (!job) return res.status(204).end();
+    const rec = await getRecord(job.accountId);
+    if (!rec) {
+      await updateJob(job.id, { status: "failed", error: "No PDI account is linked." });
+      return res.status(204).end();
+    }
+    let password;
+    try {
+      password = unlockPassword(rec);
+    } catch {
+      await updateJob(job.id, { status: "failed", error: "Could not unlock the stored login." });
+      return res.status(204).end();
+    }
+    console.log("worker claimed type=" + job.type + " job=" + job.id);
+    res.json({
+      ok: true,
+      job: {
+        id: job.id,
+        type: job.type,
+        steps: job.steps,
+        payload: job.payload || {},
+        creds: {
+          username: rec.username,
+          password,
+          cstoreUrl: rec.cstoreUrl,
+        },
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: "Could not claim a job." });
+  }
+});
+
+app.post("/worker/jobs/:id", async (req, res) => {
+  if (!requireWorker(req, res)) return;
+  try {
+    const job = await getJob(req.params.id);
+    if (!job) return res.status(404).json({ ok: false, error: "Unknown job." });
+    const patch = {
+      status: req.body.status || job.status,
+      steps: req.body.steps || job.steps,
+      index: req.body.index != null ? req.body.index : job.index,
+      result: req.body.result !== undefined ? req.body.result : job.result,
+      error: req.body.error !== undefined ? req.body.error : job.error,
+    };
+    const updated = await updateJob(job.id, patch);
+    if (job.type === "test" && (patch.status === "completed" || patch.status === "failed")) {
+      const ok = patch.status === "completed" && !(patch.result && patch.result.ok === false);
+      const message = (patch.result && patch.result.message) || patch.error || (ok ? "Connection succeeded." : "Connection failed.");
+      await setLastTest(job.accountId, { ok, at: Date.now(), message });
+    }
+    console.log("worker update type=" + job.type + " job=" + job.id + " status=" + patch.status);
+    res.json(publicJob(updated));
+  } catch (err) {
+    res.status(500).json({ ok: false, error: "Could not update the job." });
+  }
 });
 
 app.use((err, _req, res, _next) => {

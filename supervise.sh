@@ -1,27 +1,29 @@
 #!/bin/bash
-# Keep the local PDI/Grok proxy listening on 127.0.0.1:8787.
-# A public tunnel is NOT assumed; this only restarts the Node process.
+# Keep the box-side PDI worker running. It polls the Render proxy over
+# outbound HTTPS and runs Playwright locally. This only works while the box
+# is up; inbound access to the box is not required.
 set -u
 cd "$(dirname "$0")"
-export PDI_CRED_KEY_FILE="${PDI_CRED_KEY_FILE:-/workspace/.secrets/pdi-cred-key}"
-export PORT="${PORT:-8787}"
+TOKEN_FILE="${WORKER_TOKEN_FILE:-/workspace/.secrets/pdi-worker-token}"
+export PROXY_URL="${PROXY_URL:-https://tpm-pdi-proxy.onrender.com}"
+if [ -z "${WORKER_TOKEN:-}" ] && [ -f "$TOKEN_FILE" ]; then
+  WORKER_TOKEN="$(cat "$TOKEN_FILE")"
+  export WORKER_TOKEN
+fi
+if [ -z "${WORKER_TOKEN:-}" ]; then
+  echo "WORKER_TOKEN is not set and $TOKEN_FILE is missing." >&2
+  exit 1
+fi
 LOG_DIR="$(pwd)/logs"
 mkdir -p "$LOG_DIR"
 log() { echo "$(date -Iseconds) $*" >> "$LOG_DIR/supervise.log"; }
 
-port_up() { curl -sS --max-time 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; }
-
-log "supervisor starting"
+log "supervisor starting worker proxy=${PROXY_URL}"
 while true; do
-  if port_up; then
-    sleep 15
-    continue
-  fi
-  log "proxy down; starting"
-  ./start.sh >> "$LOG_DIR/proxy.log" 2>&1 &
+  log "starting box worker"
+  node bin/box-worker.mjs >> "$LOG_DIR/worker.log" 2>&1 &
   pid=$!
   log "started pid=$pid"
-  # wait until it dies, then loop to restart
   wait "$pid" || true
   log "pid $pid exited; retry in 3s"
   sleep 3

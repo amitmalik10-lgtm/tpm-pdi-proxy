@@ -6,7 +6,8 @@
   "description": "Backend proxy for AI invoice extraction and PDI C-Store linking. Not deployed to Surge.",
   "scripts": {
     "start": "node server.mjs",
-    "dry-run": "node dry-run/run.mjs"
+    "dry-run": "node dry-run/run.mjs",
+    "worker": "node bin/box-worker.mjs"
   },
   "dependencies": {
     "express": "^5.3.0",

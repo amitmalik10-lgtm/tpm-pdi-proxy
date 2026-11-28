@@ -3,22 +3,31 @@
 Node service that the AI Invoice Import static app calls over HTTPS:
 
 - `POST /extract` — Grok vision invoice reading (uses `XAI_API_KEY` from the environment)
-- `POST /pdi/link` / `test` / `unlink` / `GET /pdi/status` — store a real C-Store login, encrypted at rest (AES-256-GCM)
-- `POST /pdi/import` — Playwright worker that imports a Tripi EDI file and applies prices (first live run must be supervised)
+- `POST /pdi/link` / `unlink` / `GET /pdi/status` — store a real C-Store login, encrypted at rest (AES-256-GCM)
+- `POST /pdi/test` and `POST /pdi/import` — enqueue jobs; a box-side worker polls `/worker/claim` and runs Playwright
+- `GET /pdi/jobs/:id` — job status for the site (never includes credentials)
 
-The API key and the encryption key never ship to Surge. Default listen address is `127.0.0.1:8787`. A Cloudflare quick tunnel makes it reachable from the public site. Quick tunnels (and this process) **do not survive a box restart**; the public URL also changes if the tunnel is recreated.
-
-`PDI_DRY_RUN=1` exercises login/import without contacting a live store.
-
+The API key, encryption key, database URL, and worker token never ship to Surge.
 
 ## Render (production)
 
-The public proxy is a **free** Render web service. Set these environment variables on Render, never in the repo:
+The public proxy is a **free** Render web service at `https://tpm-pdi-proxy.onrender.com`. Set these environment variables on Render, never in the repo:
 
 - `XAI_API_KEY` — xAI Grok key
 - `PDI_CRED_KEY` — 32-byte key as 64 hex characters
 - `CORS_ORIGINS` — `https://tpm-ai-invoice-import.surge.sh,https://tpm-pricesync.surge.sh`
-- `DATABASE_URL` — internal URL of the free Render Postgres instance (`pdi-proxy-db`)
-- `PORT` is provided by Render
+- `DATABASE_URL` — **Internal** Database URL of the free Render Postgres instance (`pdi-proxy-db`)
+- `WORKER_TOKEN` — shared secret for the box worker (same value as on the box)
+- `PORT` is provided by Render; `HOST` should be `0.0.0.0`
 
-The free web service sleeps when idle (cold start about 30–60 seconds). The site shows “Waking up AI…” and retries `/health`. The free Postgres instance expires after 30 days unless upgraded. Live PDI C-Store writes need Chromium, which does not fit on the free Node instance; AI extraction still runs without it.
+The free web service sleeps when idle (cold start about 30–60 seconds). The site shows “Waking up AI…” and retries `/health`. `/health` reports `persistence: "postgres"` when `DATABASE_URL` is set, and `pdiWorker: true` when the box worker has heartbeated in the last 45 seconds.
+
+The free Postgres instance expires after 30 days unless upgraded.
+
+## Box worker (free C-Store login / import)
+
+Render’s free Node instance has no Chromium. A worker on this box (`bin/box-worker.mjs`, kept alive by `supervise.sh`) polls the proxy over **outbound HTTPS only**, presents `WORKER_TOKEN`, receives the decrypted login only for that request, runs the C-Store login or import headlessly, and posts status back.
+
+**This only works while the box is up.** If the box is replaced or the supervisor is not running, Test connection and live imports will wait and then fail with a worker-offline message. The first real import against a live store must be supervised: post-login selectors have not been verified on C-Store.
+
+`PDI_DRY_RUN=1` still exercises the Playwright module without contacting a live store, but the production worker does not set it.
