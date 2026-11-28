@@ -1,0 +1,20 @@
+{
+  "name": "pdi-proxy",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Backend proxy for AI invoice extraction and PDI C-Store linking. Not deployed to Surge.",
+  "scripts": {
+    "start": "node server.mjs",
+    "dry-run": "node dry-run/run.mjs"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "multer": "^2.5.0",
+    "puppeteer-core": "^25.19.0",
+    "pg": "^8.16.3"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
